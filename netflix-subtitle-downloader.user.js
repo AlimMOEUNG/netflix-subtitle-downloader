@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Netflix Subtitle Downloader
 // @namespace    http://tampermonkey.net/
-// @version      2.4.0
+// @version      2.5.0
 // @description  Download Netflix subtitles - Simple & Free. Fixed for the latest Netflix (encrypted subtitle manifests). For batch download (all languages/seasons) and better UX, get the full extension!
 // @author       Subtiltee
-// @match        https://www.netflix.com/watch/*
+// @match        https://www.netflix.com/*
 // @icon         https://www.netflix.com/favicon.ico
 // @grant        none
 // @license      Proprietary
@@ -146,8 +146,15 @@
     simplesdh: 'xml',
   }
 
-  // Live reference to the discovered internal track-entry container (cached across calls).
+  // Live reference to the discovered internal track-entry container (cached across calls),
+  // and the movieId it was validated for. The trackId describes the track, NOT the title
+  // ("T:2:0;1;ja;0;0;0;0;" is identical across movies), so a container cached without an
+  // owner hands back the PREVIOUS episode's URL after a "Next episode" SPA navigation.
   let internalTrackContainerRef = null
+  let internalTrackContainerMovieId = null
+  // url -> movieId it was served for. One subtitle URL belongs to exactly one title, so a
+  // URL already served for another title proves Netflix has not swapped its internals yet.
+  const servedUrlOwners = new Map()
 
   // True when `o` is a Netflix internal subtitle track entry carrying a resolved URL,
   // i.e. shaped like { trackId, urls: [{ url }], profile }.
@@ -163,8 +170,27 @@
 
   // Scan window.netflix.player.MediaSession for the array of track entries. ~3ms, run
   // only on a cache miss.
+  // Root of the container walk. MediaSession.lastPlayingPlayer is only set once playback
+  // has STARTED: before that (home-banner launch, background tab, blocked autoplay) the
+  // MediaSession walk sees ~3 nodes and every lookup fails. The player returned by the
+  // official session API is the same object and is available earlier.
+  function getInternalWalkRoot() {
+    const mediaSession = window?.netflix?.player?.MediaSession
+    if (mediaSession?.lastPlayingPlayer) return mediaSession
+    return getNetflixPlayer() || mediaSession || null
+  }
+
+  function getCurrentMovieId() {
+    try {
+      const id = getNetflixPlayer()?.getMovieId()
+      return id === undefined || id === null ? null : String(id)
+    } catch {
+      return null
+    }
+  }
+
   function discoverInternalTrackContainer() {
-    const root = window?.netflix?.player?.MediaSession
+    const root = getInternalWalkRoot()
     if (!root) return null
 
     const visited = new WeakSet()
@@ -205,36 +231,83 @@
   }
 
   // Look up a track's subtitle URL inside `container` by exact trackId match.
-  function readUrlFromContainer(container, trackId) {
+  // Prefers an entry in `preferredProfile` when Netflix loaded one; the returned extension
+  // always matches the profile actually served (never the one merely requested).
+  function readUrlFromContainer(container, trackId, preferredProfile = null) {
     if (!Array.isArray(container)) return null
+    let fallback = null
     for (const entry of container) {
       if (entry?.trackId === trackId && isInternalTrackEntry(entry)) {
         const url = entry.urls[0]?.url
-        if (url) {
-          return { url, extension: INTERNAL_PROFILE_TO_EXTENSION[entry.profile] ?? 'xml' }
+        if (!url) continue
+        const result = {
+          url,
+          profile: entry.profile,
+          extension: INTERNAL_PROFILE_TO_EXTENSION[entry.profile] ?? 'xml',
         }
+        if (!preferredProfile || entry.profile === preferredProfile) return result
+        if (!fallback) fallback = result
       }
     }
-    return null
+    return fallback
   }
 
   // Read the subtitle URL for an already-activated track from the player internals.
-  // Returns null (not an error) when the URL isn't populated yet — caller should poll.
-  function getUrlFromPlayerInternals(trackId) {
+  // Returns null (not an error) when the URL isn't populated yet or may be stale — the
+  // caller keeps polling, so we wait for the condition rather than for a fixed delay.
+  // Identity gates ported from the extension's shared injector (v1.18-v1.23):
+  //   A. the player is on another title than the one requested -> wait
+  //   B. the cached container was validated for another title -> drop and re-discover
+  //   C. the URL was already served for another title -> stale, wait. This one needs no
+  //      Netflix anchor: on an episode change the player keeps reporting the PREVIOUS
+  //      movieId for ~126ms while the container still holds its URLs.
+  function getUrlFromPlayerInternals(trackId, requestedMovieId, preferredProfile) {
     try {
+      const liveMovieId = getCurrentMovieId()
+
+      // Gate A
+      if (requestedMovieId && liveMovieId && String(requestedMovieId) !== liveMovieId) return null
+
+      // Gate B
+      if (internalTrackContainerRef && internalTrackContainerMovieId !== liveMovieId) {
+        internalTrackContainerRef = null
+        internalTrackContainerMovieId = null
+      }
+
+      // Gate C (ownership, not recency: re-downloading the same title is still accepted)
+      const accept = (result) => {
+        if (!result) return null
+        const owner = servedUrlOwners.get(result.url)
+        if (owner && liveMovieId && owner !== liveMovieId) {
+          log(`Rejected stale URL (belongs to ${owner}, now on ${liveMovieId})`)
+          return null
+        }
+        if (liveMovieId) servedUrlOwners.set(result.url, liveMovieId)
+        return result
+      }
+
       if (internalTrackContainerRef) {
-        const cached = readUrlFromContainer(internalTrackContainerRef, trackId)
+        const cached = accept(readUrlFromContainer(internalTrackContainerRef, trackId, preferredProfile))
         if (cached) return cached
-        // Ref still valid but this track's URL not loaded yet → let the poll loop retry.
+        // Valid container, URL not loaded yet for this track: let the poll loop retry
         if (internalTrackContainerRef.some(isInternalTrackEntry)) return null
       }
+
       const container = discoverInternalTrackContainer()
       if (!container) {
         internalTrackContainerRef = null
         return null
       }
+      // Cache it for the poll loop but UNLABELLED, so Gate B re-validates it next call:
+      // a re-discovery during the swap can land on the previous episode's array.
       internalTrackContainerRef = container
-      return readUrlFromContainer(container, trackId)
+      internalTrackContainerMovieId = null
+
+      const result = accept(readUrlFromContainer(container, trackId, preferredProfile))
+      // Label only under a real identity: a `null` label would make Gate B read
+      // `null !== null` -> false and keep serving the previous episode's container.
+      if (result && liveMovieId) internalTrackContainerMovieId = liveMovieId
+      return result
     } catch (e) {
       log('Error reading player internals:', e.message)
       return null
@@ -275,7 +348,10 @@
     const player = getNetflixPlayer()
     if (!player) return []
     return (player.getTimedTextTrackList?.() || [])
-      .filter((t) => !t.isNoneTrack)
+      // Netflix's "Off" entry is the forced-narrative track of the audio language (usually
+      // with no file at all). Filter on the flag, not the name: in a Japanese/Korean UI it
+      // is renamed to the language and would otherwise look like a real track.
+      .filter((t) => !t.isNoneTrack && t.isForcedNarrative !== true)
       .map((t) => ({
         language: t.bcp47 || t.language || 'unknown',
         label: t.displayName || t.language || 'Unknown',
@@ -383,10 +459,18 @@
     let attempt = 0
     const poll = () => {
       attempt++
-      const internal = getUrlFromPlayerInternals(trackId)
+      const internal = getUrlFromPlayerInternals(
+        trackId,
+        videoId,
+        format === 'auto' ? null : format
+      )
       if (internal?.url) {
-        const ext = format === 'auto' ? internal.extension : FORMAT_EXT[format] || internal.extension
-        saveSubtitleFile(internal.url, ext, track, info, videoId, btn)
+        // The extension must follow the content actually served: renaming an XML file to
+        // .vtt only produced unreadable files.
+        if (format !== 'auto' && internal.profile !== format) {
+          log(`Format ${format} not loaded by Netflix for this track, saving ${internal.profile} instead`)
+        }
+        saveSubtitleFile(internal.url, internal.extension, track, info, videoId, btn)
         return
       }
       if (attempt >= MAX_ATTEMPTS) {
